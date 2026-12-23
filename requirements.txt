@@ -1,6 +1,6 @@
 flask
 flask-cors
-networkit
+networkit==11.2.1
 osmnx
 numpy
 scipy

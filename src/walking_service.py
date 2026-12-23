@@ -54,6 +54,10 @@ CITIES = {
     }
 }
 
+# Farthest a requested point may be from its nearest graph node before it
+# counts as outside the walking network
+MAX_SNAP_DISTANCE_M = 250
+
 # Global variables to store the network
 current_city = 'kathmandu'  # Track current city
 networkit_graph = None
@@ -253,7 +257,7 @@ def switch_city(city_key):
     })
 
 def load_networkit_graph():
-    """Load or create the NetworKit graph from OSM data"""
+    """Load the pre-built NetworKit graph for the current city"""
     global networkit_graph, node_mapping, coordinate_mapping
     
     if networkit_graph is not None:
@@ -264,7 +268,6 @@ def load_networkit_graph():
         logger.error("NetworKit not available - cannot load graph")
         return None
 
-    # Always try to load pre-built NetworKit graph first (much faster than OSM creation)
     # Determine cache file based on current city
     cache_prefix = CITIES.get(current_city, {}).get('cache_prefix', 'ktm')
     base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -285,6 +288,14 @@ def load_networkit_graph():
                 node_mapping = data['node_mapping']
                 coordinate_mapping = data['coordinate_mapping']
             
+            # A file written by another NetworKit version can load without error but empty
+            node_count = networkit_graph.numberOfNodes()
+            if node_count != len(coordinate_mapping):
+                logger.error(f"Loaded graph has {node_count} nodes but the file lists {len(coordinate_mapping)} node coordinates (NetworKit {nk.__version__})")
+                logger.error("The installed NetworKit version may not match the file - check it against requirements.txt")
+                networkit_graph = None  # do not keep the rejected graph cached
+                return None
+
             load_time = time.time() - load_start
             logger.info(f"NetworKit graph loaded successfully from cache in {load_time:.2f}s")
             logger.info(f"Graph stats: {networkit_graph.numberOfNodes()} nodes, {networkit_graph.numberOfEdges()} edges")
@@ -292,102 +303,13 @@ def load_networkit_graph():
             return networkit_graph
             
         except Exception as e:
-            logger.error(f"Failed to load cached NetworKit graph: {e}")
-            logger.warning("Cache file appears corrupted, will attempt to create new graph from OSM")
-            # Fall through to create new graph
+            logger.error(f"Failed to load cached NetworKit graph {cache_file}: {type(e).__name__}: {e}", exc_info=True)
+            logger.error("Delete that file first - src/download_data.py skips the download while it exists")
     else:
-        logger.warning(f"No cached NetworKit graph found at {cache_file}")
-        logger.info("Will create new graph from OSM data (this may take several minutes)")
+        logger.error(f"No cached NetworKit graph found at {cache_file}")
 
-    # Only create new NetworKit graph from OSM data if cache loading failed
-    logger.warning("FALLBACK: Creating new NetworKit graph from OSM data...")
-    logger.warning("This should rarely happen - the cached graph should be used instead!")
-    logger.info("This process may take 2-5 minutes depending on network speed...")
-    
-    if ox is None:
-        logger.error("OSMnx not available - cannot create graph from OSM")
-        logger.error("Without OSMnx, cannot fallback to create new graph")
-        return None
-
-    try:
-        # Download OSM data for Mexico City
-        logger.info("Downloading OSM street network for Mexico City...")
-        create_start = time.time()
-        
-        # Mexico City bounding box (slightly larger area for better coverage)
-        north, south, east, west = 19.59, 19.25, -98.95, -99.35
-        
-        # Download walking network (much faster than driving network)
-        osm_graph = ox.graph_from_bbox(
-            north, south, east, west,
-            network_type='walk',
-            simplify=True,
-            retain_all=False,
-            truncate_by_edge=True
-        )
-        
-        download_time = time.time() - create_start
-        logger.info(f"OSM download completed in {download_time:.2f}s")
-        logger.info(f"OSM graph: {len(osm_graph.nodes)} nodes, {len(osm_graph.edges)} edges")
-
-        # Convert OSMnx graph to NetworKit graph (much faster conversion)
-        logger.info("Converting OSMnx graph to NetworKit...")
-        convert_start = time.time()
-        
-        # Create NetworKit graph
-        networkit_graph = nk.Graph(len(osm_graph.nodes), weighted=True, directed=False)
-        
-        # Create mappings
-        osm_to_nk = {}
-        coordinate_mapping = {}
-        node_mapping = {}
-        
-        # Add nodes with coordinate mapping
-        for i, (osm_id, data) in enumerate(osm_graph.nodes(data=True)):
-            osm_to_nk[osm_id] = i
-            lat, lng = data['y'], data['x']
-            coordinate_mapping[i] = (lat, lng)
-            # Create a spatial hash for quick lookup (round to ~10m precision)
-            coord_key = (round(lat, 4), round(lng, 4))
-            node_mapping[coord_key] = i
-
-        # Add edges with distances
-        for u, v, data in osm_graph.edges(data=True):
-            nk_u = osm_to_nk[u]
-            nk_v = osm_to_nk[v]
-            # Use length if available, otherwise calculate from coordinates
-            if 'length' in data:
-                weight = data['length']
-            else:
-                lat1, lng1 = coordinate_mapping[nk_u]
-                lat2, lng2 = coordinate_mapping[nk_v]
-                weight = haversine_distance(lat1, lng1, lat2, lng2)
-            
-            networkit_graph.addEdge(nk_u, nk_v, weight)
-
-        convert_time = time.time() - convert_start
-        total_time = time.time() - create_start
-        
-        logger.info(f"NetworKit conversion completed in {convert_time:.2f}s")
-        logger.info(f"Total graph creation time: {total_time:.2f}s")
-        logger.info(f"NetworKit graph: {networkit_graph.numberOfNodes()} nodes, {networkit_graph.numberOfEdges()} edges")
-
-        # Save to cache for future use
-        logger.info(f"Saving NetworKit graph to {cache_file} for future use...")
-        cache_data = {
-            'graph': networkit_graph,
-            'node_mapping': node_mapping,
-            'coordinate_mapping': coordinate_mapping
-        }
-        with open(cache_file, 'wb') as f:
-            pickle.dump(cache_data, f)
-        logger.info("NetworKit graph cached successfully")
-
-        return networkit_graph
-
-    except Exception as e:
-        logger.error(f"Failed to create NetworKit graph: {e}")
-        return None
+    logger.error("Run src/download_data.py to build the walking graph, then start the service again")
+    return None
 
 def haversine_distance(lat1, lng1, lat2, lng2):
     """Calculate haversine distance between two points in meters"""
@@ -407,12 +329,6 @@ def find_nearest_node(lat, lng):
     """Find the nearest NetworKit node to given coordinates - ULTRA-OPTIMIZED VERSION"""
     if not coordinate_mapping:
         return None
-    
-    # Try exact match first (for speed) - increased precision for better hits
-    for precision in [4, 3, 2]:  # Try different precision levels
-        coord_key = (round(lat, precision), round(lng, precision))
-        if coord_key in node_mapping:
-            return node_mapping[coord_key]
     
     # OPTIMIZED: Use pre-computed numpy arrays for vectorized operations
     global _node_ids_array, _coords_array, _spatial_index, _spatial_node_ids
@@ -534,6 +450,20 @@ def get_walking_distances_batch():
         if center_node is None:
             return jsonify({'error': 'Could not find nearest node to center point'}), 400
         
+        # Reject points too far from the network instead of routing from a distant node.
+        # The nearest node is picked in degree space (KD-tree on lat/lng), so this
+        # can read up to ~13% above the true nearest; project to metres if 250 m must be exact.
+        node_lat, node_lng = coordinate_mapping[center_node]
+        snap_distance_m = float(haversine_distance(center_lat, center_lng, node_lat, node_lng))
+        if snap_distance_m > MAX_SNAP_DISTANCE_M:
+            logger.warning(f"Point ({center_lat}, {center_lng}) is {snap_distance_m:.0f} m from the nearest node - outside the walking network")
+            return jsonify({
+                'error': 'Point is outside the walking network',
+                'code': 'outside_walking_network',
+                'nearest_node_distance_m': round(snap_distance_m),
+                'max_distance_m': MAX_SNAP_DISTANCE_M
+            }), 400
+
         station_nodes = []
         valid_stations = []
         for station in stations:
@@ -647,9 +577,6 @@ if __name__ == '__main__':
         file_size = os.path.getsize(cache_file) / (1024 * 1024)  # Size in MB
         logger.info(f"Found cached NetworKit graph: {cache_file} ({file_size:.1f} MB)")
         logger.info("Service will use cached graph for fast startup")
-    else:
-        logger.warning(f"No cached graph found at {cache_file}")
-        logger.warning("Service will need to download and create graph from OSM (may take 2-5 minutes)")
     
     # Pre-load the graph at startup for better performance
     logger.info("Pre-loading NetworKit graph...")
@@ -658,7 +585,8 @@ if __name__ == '__main__':
     if graph_result is not None:
         logger.info("NetworKit graph loaded successfully - service ready!")
     else:
-        logger.error("Failed to load NetworKit graph - service may not function properly")
+        logger.error("Failed to load NetworKit graph - cannot start the service")
+        sys.exit(1)
     
     # Get port from environment variable or default to 8081 (8080 is often taken on Windows)
     port = int(os.environ.get("PORT", 8081))

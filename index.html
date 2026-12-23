@@ -1260,7 +1260,7 @@
                     closestStations = calculateEuclideanDistancesWithCache(center);
                     // Say so - otherwise the fallback silently draws straight lines that
                     // look like a broken walking mode rather than an unreachable backend.
-                    document.getElementById('network-label').textContent = 'Walking Network (routing offline)';
+                    document.getElementById('network-label').textContent = error.networkLabel || 'Walking Network (routing offline)';
                     
                 } finally {
                     // Only cleanup if this is still the current calculation
@@ -1539,7 +1539,17 @@
                 if (!response.ok) {
                     const errorText = await response.text();
                     console.error(`❌ API Error Response (${response.status}):`, errorText);
-                    throw new Error(`HTTP error! status: ${response.status}, body: ${errorText}`);
+                    const httpError = new Error(`HTTP error! status: ${response.status}, body: ${errorText}`);
+                    try {
+                        const errorBody = JSON.parse(errorText);
+                        if (errorBody.code === 'outside_walking_network') {
+                            // Routing is up; this point just cannot be snapped. Show the server's reason.
+                            httpError.networkLabel = errorBody.error;
+                        }
+                    } catch (parseError) {
+                        // Body is not JSON - leave it as a generic server error
+                    }
+                    throw httpError;
                 }
                 
                 const data = await response.json();
@@ -1611,8 +1621,12 @@
                     throw error; // Re-throw cancellation errors
                 }
                 logger.error('Error calculating OSM distances:', error);
-                // Fallback to fully optimized Euclidean distance
-                return calculateEuclideanDistancesWithCache(center);
+                if (error.message === 'Invalid parameters') {
+                    // No stations within range, so nothing was sent to the server
+                    error.networkLabel = 'Point is outside the walking network';
+                }
+                // Rethrow so the caller falls back to straight lines and labels it
+                throw error;
             }
         }
         
